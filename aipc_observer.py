@@ -2049,7 +2049,8 @@ def resolve_preset(preset_name, supported):
 def boot_model_once(repo, key, entry, monitor_port, preset="baseline",
                     cache_ram=True, force=False, runner=_run,
                     override_path=OVERRIDE_FILE, nvlink_mode=None,
-                    logging_config_path=VLLM_LOGGING_CONFIG_FILE):
+                    logging_config_path=VLLM_LOGGING_CONFIG_FILE,
+                    port_container_getter=detect_container):
     """Boot a model variant in a single phase — no switch.sh + restart dance.
 
     Resolves the compose config, builds the override with preset flags
@@ -2146,6 +2147,20 @@ def boot_model_once(repo, key, entry, monitor_port, preset="baseline",
     if dropped:
         detail += f" dropped={','.join(dropped)}"
     audit("boot", detail)
+    # `docker compose up` only manages its OWN compose project, so a switch to a
+    # different variant's compose file leaves the previously-running container
+    # holding monitor_port and the new one dies with ":<port> already allocated"
+    # (the recurring switch failure). Stop + remove whatever currently owns the
+    # port first — it is by definition the model this boot replaces. Same-compose
+    # restarts are covered too: the container is torn down, then recreated fresh.
+    stale = port_container_getter(monitor_port)
+    if stale:
+        audit("boot-teardown", f"stopping port holder {stale} before {key}")
+        runner(["docker", "stop", stale], env=env, cwd=cwd, timeout=90)
+        try:
+            runner(["docker", "rm", "-f", stale], env=env, cwd=cwd, timeout=30)
+        except Exception as e:  # already gone / race — the stop is what matters
+            print(f"[observer] boot: rm {stale} after stop: {e}", flush=True)
     runner(
         ["docker", "compose", "-f", compose_path, "-f", override_path,
          "up", "-d", "--remove-orphans"],

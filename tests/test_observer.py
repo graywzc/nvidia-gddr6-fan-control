@@ -2988,6 +2988,37 @@ class BootModelOnceTests(unittest.TestCase):
         with open(self.override_path) as f:
             return json.load(f), runner
 
+    def _boot_with_port_holder(self, holder):
+        import tempfile
+        runner = FakeRunner(VLLM_CONFIG_JSON)
+        aipc_observer.boot_model_once(
+            "/repo", "vllm/dual",
+            {"compose_path": "models/m/vllm/compose/dual/fp8.yml"}, 8020,
+            preset="baseline", runner=runner, override_path=self.override_path,
+            logging_config_path=tempfile.mktemp(suffix=".json"),
+            port_container_getter=lambda p: holder,
+        )
+        return [c["cmd"] for c in runner.calls]
+
+    def test_boot_stops_container_holding_the_port_first(self):
+        # THE SWITCH BUG: `docker compose up` only manages its own project, so a
+        # switch to a different variant's compose leaves the prior container
+        # holding :8020 and the new one fails to bind. boot_model_once must stop
+        # + remove the port holder BEFORE the compose up.
+        cmds = self._boot_with_port_holder("llama-cpp-tess-4-27b")
+        self.assertIn(["docker", "stop", "llama-cpp-tess-4-27b"], cmds)
+        self.assertTrue(any(c[:3] == ["docker", "rm", "-f"]
+                            and "llama-cpp-tess-4-27b" in c for c in cmds))
+        stop_i = next(i for i, c in enumerate(cmds) if c[:2] == ["docker", "stop"])
+        up_i = next(i for i, c in enumerate(cmds)
+                    if "compose" in c and "up" in c)
+        self.assertLess(stop_i, up_i, "teardown must precede compose up")
+
+    def test_boot_no_teardown_when_port_free(self):
+        cmds = self._boot_with_port_holder(None)
+        self.assertFalse(any(c[:2] == ["docker", "stop"] for c in cmds))
+        self.assertTrue(any("compose" in c and "up" in c for c in cmds))
+
     def test_nvlink_mode_force_off_sets_env(self):
         override, _ = self._boot(nvlink_mode="force_off")
         env = override["services"]["svc"].get("environment") or {}
