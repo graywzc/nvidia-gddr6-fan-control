@@ -60,6 +60,28 @@ else
     echo "Keeping existing $CASE_FAN_CONFIG_DEST (not overwriting)"
 fi
 
+# Oncall alerts: point the observer at a self-hosted ntfy when its access token
+# is on this host. The token stays outside the repo (it is a secret); the env
+# file is root-only. Without a token, the observer keeps its ntfy.sh default.
+NTFY_ENV_DEST=$CONFIG_DIR/ntfy.env
+NTFY_TOKEN_FILE=${NTFY_TOKEN_FILE:-$(getent passwd "${SUDO_USER:-root}" | cut -d: -f6)/.secrets/NTFY_SELF_TOKEN}
+if [[ -r "$NTFY_TOKEN_FILE" ]]; then
+    # Use the local server over loopback when this host runs ntfy (no tailnet
+    # dependency); otherwise reach it over the tailnet by MagicDNS name.
+    if python3 -c 'import urllib.request,sys; urllib.request.urlopen("http://127.0.0.1:2586/v1/health", timeout=3)' 2>/dev/null; then
+        ntfy_server=${NTFY_SELF_SERVER:-http://127.0.0.1:2586}
+    else
+        ntfy_server=${NTFY_SELF_SERVER:-http://aipc}
+    fi
+    echo "Installing $NTFY_ENV_DEST (oncall alerts -> $ntfy_server)"
+    ( umask 077
+      printf 'AIPC_OBSERVER_NTFY_SERVER=%s\nAIPC_OBSERVER_NTFY_TOKEN=%s\n' \
+          "$ntfy_server" "$(tr -d '[:space:]' < "$NTFY_TOKEN_FILE")" > "$NTFY_ENV_DEST.tmp" )
+    mv "$NTFY_ENV_DEST.tmp" "$NTFY_ENV_DEST"
+else
+    echo "No ntfy token at $NTFY_TOKEN_FILE; oncall alerts keep the ntfy.sh default"
+fi
+
 # Ensure the state directory exists with sensible permissions.
 install -d -m 755 /var/lib/nvidia-gddr6-fan-control
 

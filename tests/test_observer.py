@@ -4376,6 +4376,46 @@ class SendNtfyTests(unittest.TestCase):
             captured["headers"]["Tags"], "rotating_light,warning"
         )
 
+    def test_falls_back_without_token_when_primary_fails(self):
+        calls = []
+
+        class Resp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake_urlopen(req, timeout=5):
+            headers = dict(req.header_items())
+            calls.append((req.full_url, headers.get("Authorization")))
+            if req.full_url.startswith("http://self"):
+                raise OSError("connection refused")
+            return Resp()
+
+        with mock.patch.object(aipc_observer, "NTFY_SERVER", "http://self"), \
+                mock.patch.object(aipc_observer, "NTFY_TOKEN", "tk_secret"), \
+                mock.patch.object(aipc_observer, "NTFY_FALLBACK", "https://fallback"), \
+                mock.patch.object(aipc_observer.urllib.request, "urlopen", fake_urlopen):
+            self.assertTrue(aipc_observer.send_ntfy("boom", title="t"))
+
+        topic = aipc_observer.NTFY_TOPIC
+        self.assertEqual(calls, [
+            (f"http://self/{topic}", "Bearer tk_secret"),
+            (f"https://fallback/{topic}", None),  # the token never goes to the fallback
+        ])
+
+    def test_no_fallback_when_disabled(self):
+        def boom(req, timeout=5):
+            raise OSError("down")
+
+        with mock.patch.object(aipc_observer, "NTFY_SERVER", "http://self"), \
+                mock.patch.object(aipc_observer, "NTFY_FALLBACK", ""), \
+                mock.patch.object(aipc_observer.urllib.request, "urlopen", boom):
+            self.assertFalse(aipc_observer.send_ntfy("x", title="t"))
+
     def test_network_error_returns_false_without_raising(self):
         def boom(req, timeout=5):
             raise OSError("no route to host")

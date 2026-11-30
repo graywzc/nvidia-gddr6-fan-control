@@ -7,6 +7,9 @@ Wants=network-online.target tailscaled.service
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/nvidia-gddr6-fan-control --listen-tailscale
+# Oncall ntfy target (AIPC_OBSERVER_NTFY_*), written by install-linux.sh when
+# a self-hosted ntfy token is present. Optional: without it, ntfy.sh is used.
+EnvironmentFile=-/etc/nvidia-gddr6-fan-control/ntfy.env
 Restart=on-failure
 RestartSec=5
 # stdout/stderr are captured by journald automatically.
