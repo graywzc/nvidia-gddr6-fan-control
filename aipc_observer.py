@@ -87,10 +87,6 @@ NTFY_TOPIC = os.environ.get("AIPC_OBSERVER_NTFY_TOPIC", "oncall-alert")
 # Optional bearer token for protected ntfy topics; the public ntfy.sh topic
 # needs none.
 NTFY_TOKEN = os.environ.get("AIPC_OBSERVER_NTFY_TOKEN") or None
-# When the primary server is a self-hosted one, a failed push is retried here
-# (without the token) so an alert still goes out if that server is down. Set
-# AIPC_OBSERVER_NTFY_FALLBACK="" to disable.
-NTFY_FALLBACK = os.environ.get("AIPC_OBSERVER_NTFY_FALLBACK", "https://ntfy.sh").rstrip("/")
 WATCHDOG_ENABLED = os.environ.get("AIPC_OBSERVER_WATCHDOG", "1") != "0"
 WATCHDOG_INTERVAL = 5.0
 # How long /v1/models must stay unreachable (after the model was healthy)
@@ -3559,15 +3555,11 @@ def send_ntfy(message, *, title=None, priority="high", tags=None, timeout=5):
         headers["Title"] = title.encode("ascii", "ignore").decode() or "alert"
     if tags:
         headers["Tags"] = ",".join(tags)
-    primary = dict(headers)
     if NTFY_TOKEN:
-        primary["Authorization"] = f"Bearer {NTFY_TOKEN}"
-    if _post_ntfy(NTFY_SERVER, message, primary, timeout):
-        return True
-    if NTFY_FALLBACK and NTFY_FALLBACK != NTFY_SERVER:
-        print(f"WARNING: retrying ntfy notify via {NTFY_FALLBACK}", file=sys.stderr)
-        return _post_ntfy(NTFY_FALLBACK, message, headers, timeout)
-    return False
+        headers["Authorization"] = f"Bearer {NTFY_TOKEN}"
+    # No fallback to another server here: when this points at a notify relay,
+    # the relay owns delivery (including SMS when ntfy is down).
+    return _post_ntfy(NTFY_SERVER, message, headers, timeout)
 
 
 def _post_ntfy(server, message, headers, timeout):
