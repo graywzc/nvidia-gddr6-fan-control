@@ -87,6 +87,10 @@ NTFY_TOPIC = os.environ.get("AIPC_OBSERVER_NTFY_TOPIC", "oncall-alert")
 # Optional bearer token for protected ntfy topics; the public ntfy.sh topic
 # needs none.
 NTFY_TOKEN = os.environ.get("AIPC_OBSERVER_NTFY_TOKEN") or None
+# When the primary server is a self-hosted one, a failed push is retried here
+# (without the token) so an alert still goes out if that server is down. Set
+# AIPC_OBSERVER_NTFY_FALLBACK="" to disable.
+NTFY_FALLBACK = os.environ.get("AIPC_OBSERVER_NTFY_FALLBACK", "https://ntfy.sh").rstrip("/")
 WATCHDOG_ENABLED = os.environ.get("AIPC_OBSERVER_WATCHDOG", "1") != "0"
 WATCHDOG_INTERVAL = 5.0
 # How long /v1/models must stay unreachable (after the model was healthy)
@@ -3549,23 +3553,33 @@ def send_ntfy(message, *, title=None, priority="high", tags=None, timeout=5):
     every error is swallowed (logged to stderr) like the read-only fetch_*
     helpers above. Returns True only on a confirmed 2xx.
     """
-    url = f"{NTFY_SERVER}/{NTFY_TOPIC}"
     headers = {"Priority": str(priority)}
     if title:
         # ntfy headers must be latin-1 safe; emoji in titles would 400.
         headers["Title"] = title.encode("ascii", "ignore").decode() or "alert"
     if tags:
         headers["Tags"] = ",".join(tags)
+    primary = dict(headers)
     if NTFY_TOKEN:
-        headers["Authorization"] = f"Bearer {NTFY_TOKEN}"
+        primary["Authorization"] = f"Bearer {NTFY_TOKEN}"
+    if _post_ntfy(NTFY_SERVER, message, primary, timeout):
+        return True
+    if NTFY_FALLBACK and NTFY_FALLBACK != NTFY_SERVER:
+        print(f"WARNING: retrying ntfy notify via {NTFY_FALLBACK}", file=sys.stderr)
+        return _post_ntfy(NTFY_FALLBACK, message, headers, timeout)
+    return False
+
+
+def _post_ntfy(server, message, headers, timeout):
     try:
         req = urllib.request.Request(
-            url, data=message.encode("utf-8"), headers=headers, method="POST"
+            f"{server}/{NTFY_TOPIC}", data=message.encode("utf-8"),
+            headers=headers, method="POST",
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return 200 <= resp.status < 300
     except Exception as e:
-        print(f"WARNING: ntfy notify failed: {e}", file=sys.stderr)
+        print(f"WARNING: ntfy notify via {server} failed: {e}", file=sys.stderr)
         return False
 
 
