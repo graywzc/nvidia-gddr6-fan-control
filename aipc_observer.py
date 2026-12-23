@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import deque
 from datetime import datetime
@@ -1165,12 +1166,15 @@ def inspect_container(name):
         labeled_cache = infer_cache_ram_enabled(cmd)
     else:
         labeled_cache = labeled_cache.lower() == "true"
-    cache_supported = engine != "vllm"
+    cache_supported = engine != "vllm" and bool(cmd)
     if not cache_supported:
         labeled_cache = False
+    # No command means the entrypoint is a launcher script with its arguments
+    # baked in (Strata, QEngine), not a server CLI: exec-ing it with --help
+    # would start a second server inside the running container.
     help_info = inspect_container_help(
         name, data.get("entrypoint"), engine=engine, image=data.get("image")
-    )
+    ) if cmd else None
     help_index = (help_info or {}).get("flags") or {}
     if help_info and "flags" in help_info:
         help_info = {k: v for k, v in help_info.items() if k != "flags"}
@@ -2156,8 +2160,38 @@ def _compose_env(model_info):
     return env
 
 
+def _apply_repo_model_dir(env, repo, runner=_run):
+    """Fill in MODEL_DIR from club-3090's saved settings when env lacks it.
+
+    switch.sh loads those settings before it runs docker compose; the observer
+    runs compose directly, so without this a compose file falls back to
+    <repo>/models-cache and mounts an empty folder. club-3090's own resolver
+    does the lookup, as the repo owner, because the settings may live in that
+    user's ~/.config. Older checkouts have no resolver: env is left as it is.
+    """
+    lib = "scripts/lib/club-config.sh"
+    if env.get("MODEL_DIR") or not repo \
+            or not os.path.exists(os.path.join(repo, lib)):
+        return
+    # "|| true": club_config_get exits 1 for a key that isn't set anywhere.
+    script = f'source {lib}; club_config_get MODEL_DIR "$PWD" || true'
+    try:
+        value = runner(_repo_owner_cmd(repo, ["bash", "-c", script]),
+                       env=dict(os.environ), cwd=repo, timeout=30).strip()
+    except Exception as e:
+        print(f"WARNING: could not read MODEL_DIR from {repo}: {e}",
+              file=sys.stderr)
+        return
+    if value:
+        env["MODEL_DIR"] = value
+
+
 def compose_baseline_command(compose_file, service, env, cwd, runner=_run):
-    """Resolve the variant's own (preset-free) command via compose config."""
+    """Resolve the variant's own (preset-free) command via compose config.
+
+    Returns None when the service has no command: its entrypoint is a launcher
+    that takes no server flags, so there is nothing for a preset to edit.
+    """
     out = runner(
         ["docker", "compose", "-f", compose_file, "config", "--format", "json"],
         env=env, cwd=cwd, timeout=60,
@@ -2165,7 +2199,7 @@ def compose_baseline_command(compose_file, service, env, cwd, runner=_run):
     services = (json.loads(out).get("services") or {})
     command = (services.get(service) or {}).get("command")
     if not command:
-        raise RuntimeError(f"service {service!r} has no command in {compose_file}")
+        return None
     if isinstance(command, str):
         import shlex
 
@@ -2372,6 +2406,11 @@ def stop_conflicting_model(repo, entry, running_model_info, target_project=None,
     )
 
 
+def _unsupported_capabilities(mode, cache_ram):
+    """Everything a mode/cache request asked for, when none of it can apply."""
+    return [*MODE_CAPABILITIES[mode], *(["ram_cache"] if cache_ram else [])]
+
+
 def boot_model_once(repo, key, entry, monitor_port, preset="baseline",
                     cache_ram=True, force=False, runner=_run,
                     override_path=OVERRIDE_FILE, nvlink_mode=None,
@@ -2423,6 +2462,7 @@ def boot_model_once(repo, key, entry, monitor_port, preset="baseline",
     }
 
     env = _compose_env(mi)
+    _apply_repo_model_dir(env, repo, runner=runner)
     cwd = repo
     engine = infer_engine(mi)
     effective_cache_ram = bool(cache_ram) and engine != "vllm"
@@ -2433,7 +2473,10 @@ def boot_model_once(repo, key, entry, monitor_port, preset="baseline",
     if mode != "baseline" or effective_cache_ram:
         baseline = compose_baseline_command(compose_path, service_name, env,
                                             cwd, runner=runner)
-        if engine == "vllm":
+        if baseline is None:
+            dropped = _unsupported_capabilities(mode, effective_cache_ram)
+            mode, effective_cache_ram = "baseline", False
+        elif engine == "vllm":
             tweaks = VLLM_PRESET_FLAGS.get(mode, [])
             preset_env, preset_volumes = vllm_preset_overrides(
                 mode, logging_config_path)
@@ -2449,9 +2492,10 @@ def boot_model_once(repo, key, entry, monitor_port, preset="baseline",
                    for f, _ in tweaks):
                 reset_prompt_dir()
                 preset_volumes = [f"{HOST_PROMPT_DIR}:{CONTAINER_PROMPT_DIR}"]
-        argv = apply_preset_to_command(baseline, tweaks)
-        if engine == "vllm":
-            argv = remove_command_options(argv, ["--cache-ram"])
+        if baseline is not None:
+            argv = apply_preset_to_command(baseline, tweaks)
+            if engine == "vllm":
+                argv = remove_command_options(argv, ["--cache-ram"])
 
     if nvlink_mode and nvlink_mode != "auto":
         preset_env = {"NVLINK_MODE": nvlink_mode, **(preset_env or {})}
@@ -2516,13 +2560,16 @@ def restart_model(preset_name, model_info=None, runner=_run, cache_ram=None,
     if cache_ram is None:
         cache_ram = LEGACY_PRESET_CACHE_DEFAULT.get(str(preset_name), True)
     mi = model_info if model_info is not None else state.model_info
-    missing = [k for k in ("compose_file", "service", "working_dir", "command")
+    missing = [k for k in ("compose_file", "service", "working_dir")
                if not mi.get(k)]
     if missing:
         raise RuntimeError(f"model info incomplete ({', '.join(missing)}); "
                            "is the model container running?")
     compose_file = mi["compose_file"].split(",")[0]
     env = _compose_env(mi)
+    # Only a /models mount is read back as model_dir; other engines mount the
+    # weights elsewhere (Strata: /gguf), so fall back to the saved setting.
+    _apply_repo_model_dir(env, _config.get("model_repo"), runner=runner)
     cwd = mi["working_dir"]
     engine = infer_engine(mi)
     effective_cache_ram = bool(cache_ram) and engine != "vllm"
@@ -2533,7 +2580,10 @@ def restart_model(preset_name, model_info=None, runner=_run, cache_ram=None,
     if mode != "baseline" or effective_cache_ram:
         baseline = compose_baseline_command(compose_file, mi["service"], env,
                                             cwd, runner=runner)
-        if engine == "vllm":
+        if baseline is None:
+            dropped = _unsupported_capabilities(mode, effective_cache_ram)
+            mode, effective_cache_ram = "baseline", False
+        elif engine == "vllm":
             # vLLM: inject its own request-logging flags directly; the llama.cpp
             # --help capability probe doesn't apply (and can't run here).
             tweaks = VLLM_PRESET_FLAGS.get(mode, [])
@@ -2544,9 +2594,10 @@ def restart_model(preset_name, model_info=None, runner=_run, cache_ram=None,
                 mode, _supported_flags(mi, help_getter))
             if effective_cache_ram:
                 tweaks = [*tweaks, CACHE_RAM_TWEAK]
-        argv = apply_preset_to_command(baseline, tweaks)
-        if engine == "vllm":
-            argv = remove_command_options(argv, ["--cache-ram"])
+        if baseline is not None:
+            argv = apply_preset_to_command(baseline, tweaks)
+            if engine == "vllm":
+                argv = remove_command_options(argv, ["--cache-ram"])
     # Always pin the running image: launchers may have injected a different
     # image (e.g. BEELLAMA_IMAGE) than the compose file's fallback, and a
     # restart must never silently switch images.
@@ -3287,7 +3338,7 @@ def _wait_for_model_info(monitor_port, timeout=120):
         if name:
             info = inspect_container(name)
             if info and all(info.get(k) for k in
-                            ("compose_file", "service", "working_dir", "command")):
+                            ("compose_file", "service", "working_dir")):
                 return info
         time.sleep(2)
     raise RuntimeError("new container did not become inspectable in time")
@@ -3437,8 +3488,11 @@ def _install_worker(repo, variant, preset, monitor_port, force, retry,
                         catalog=state.catalog)
                 with profile.phase("ready_wait"):
                     ready_waiter(monitor_port)
-                detail = f"switched to {variant} (mode {preset}, " \
-                         f"cache {'on' if cache_ram else 'off'})"
+                dropped = boot_result.get("dropped_capabilities") or []
+                note = (f" — this build can't do {', '.join(dropped)}"
+                        if dropped else "")
+                detail = f"switched to {variant} (mode {boot_result['preset']}, " \
+                         f"cache {'on' if boot_result.get('cache_ram') else 'off'}){note}"
                 _start_step(
                     "switch", detail,
                     done=True, ok=True
@@ -3508,10 +3562,56 @@ def _restart_worker(preset, monitor_port, cache_ram=None, runner=_run,
         _control_lock.release()
 
 
+# API key of the engine on each local port, learned from its container after a
+# 401. In memory only: never put it in model_info, which the dashboard serves.
+_engine_api_keys = {}
+
+
+def container_api_key(name, runner=_run):
+    """The API_KEY a container was started with, or None."""
+    try:
+        env = json.loads(runner(
+            ["docker", "inspect", name, "--format", "{{json .Config.Env}}"],
+            timeout=5))
+    except Exception:
+        return None
+    return _env_list_to_map(env).get("API_KEY") or None
+
+
+def _engine_urlopen(url, timeout=5):
+    """urlopen that authenticates to a local engine which demands a key.
+
+    Strata answers only /health without `Authorization: Bearer <key>`. The key
+    is looked up when a request is refused, in the container publishing that
+    port, so it is the one the server uses and only that server is sent it.
+    """
+    parts = urllib.parse.urlsplit(url)
+    port = parts.port if parts.hostname == "127.0.0.1" else None
+
+    def attempt(key):
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
+        return urllib.request.urlopen(
+            urllib.request.Request(url, headers=headers), timeout=timeout)
+
+    key = _engine_api_keys.get(port)
+    try:
+        return attempt(key)
+    except urllib.error.HTTPError as e:
+        if e.code != 401 or port is None:
+            raise
+        name = detect_container(port)
+        fresh = container_api_key(name) if name else None
+        if not fresh or fresh == key:
+            raise
+        e.close()
+        _engine_api_keys[port] = fresh
+        return attempt(fresh)
+
+
 def fetch_json(url, timeout=5):
     """GET a JSON endpoint, returning the parsed body or None on any failure."""
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
+        with _engine_urlopen(url, timeout=timeout) as resp:
             return json.loads(resp.read().decode())
     except Exception:
         return None
@@ -3520,7 +3620,7 @@ def fetch_json(url, timeout=5):
 def fetch_text(url, timeout=5):
     """GET a text endpoint, returning the body or None on any failure."""
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
+        with _engine_urlopen(url, timeout=timeout) as resp:
             return resp.read().decode()
     except Exception:
         return None
