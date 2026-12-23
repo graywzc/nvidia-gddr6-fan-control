@@ -3926,13 +3926,212 @@ def vllm_timeline_sample(metrics):
     }
 
 
+def parse_strata_metrics(text):
+    """Strata's /metrics is one JSON document, not Prometheus text.
+
+    Returns it parsed, or None for any other engine's payload. Recognizing the
+    payload itself means this needs no engine detection from container names.
+    """
+    if not (text or "").lstrip().startswith("{"):
+        return None
+    try:
+        raw = json.loads(text)
+    except ValueError:
+        return None
+    if isinstance(raw, dict) and all(
+            isinstance(raw.get(k), dict) for k in ("live", "totals")):
+        return raw
+    return None
+
+
+def summarize_strata_metrics(raw):
+    """Map Strata's totals and live view onto the dashboard's metric names."""
+    live, totals = raw["live"], raw["totals"]
+    busy = live.get("state") in ("reading", "generating")
+    waiting = live.get("waiting") or 0
+    prompt = totals.get("prompt_tokens") or 0
+    cached = min(totals.get("reused") or 0, prompt)
+    output = totals.get("output_tokens") or 0
+    out = {
+        "available": True, "engine": "strata",
+        "scraped_at": raw.get("time") or time.time(),
+        # `running` counts requests still waiting for the engine as well.
+        "processing": max(0, live.get("running", int(busy)) - waiting),
+        "queued": max(live.get("queued") or 0, waiting),
+        "prompt_tokens_total": prompt,
+        "prompt_tokens_cached_total": cached,
+        "prompt_tokens_computed_total": prompt - cached,
+        "gen_tokens_total": output,
+        "requests_total": totals.get("requests") or 0,
+        "prompt_seconds_total": (totals.get("prompt_ms") or 0) / 1000,
+        "gen_seconds_total": (totals.get("decode_ms") or 0) / 1000,
+    }
+    # Totals cover busy time only, so these are session averages already.
+    for kind, tokens in (("prompt", prompt - cached), ("gen", output)):
+        secs = out[f"{kind}_seconds_total"]
+        if secs > 0:
+            rate = round(tokens / secs, 1)
+            out[f"{kind}_tps_avg"] = out[f"{kind}_tps_session_avg"] = rate
+    if prompt:
+        out["prefix_cache_hit_pct"] = round(100.0 * cached / prompt, 1)
+    if totals.get("drafts_offered"):
+        out["spec_accept_pct"] = round(
+            100.0 * (totals.get("drafts_accepted") or 0)
+            / totals["drafts_offered"], 1)
+    return out
+
+
+class StrataTracker:
+    """Turn Strata's /metrics into request rows and slot cards.
+
+    Strata keeps a record of every finished request and a live view of the
+    running ones, so rows come from there instead of from container logs.
+    Prompts and replies are not in it.
+    """
+
+    FAILED = ("cancel", "disconnect", "error", "timeout")
+    SEEN_MAX = 2000
+
+    def __init__(self, observer_state=None):
+        self.state = observer_state or state
+        self.seen = {}      # finished request ids already shown, oldest first
+        self.live = {}      # task_id -> the running request's row
+
+    def missed_requests(self, raw):
+        """True when finished requests may have fallen off the short list.
+
+        /metrics lists the last 12; `?requests=all` lists every one kept.
+        """
+        records = raw.get("requests") or []
+        return ((raw.get("requests_kept") or 0) > len(records)
+                and not any(rec.get("id") in self.seen for rec in records))
+
+    def _row(self, task_id, start):
+        return {
+            "id": task_id, "task_id": task_id, "engine": "strata",
+            "start_time": start, "start_time_str": local_time_str(start),
+            "status": "processing", "path": "/v1/chat/completions",
+            "model": self.state.model_name or "strata",
+        }
+
+    def _finished_row(self, rec):
+        start = rec.get("time") or time.time()
+        end = start + (rec.get("duration_s") or 0)
+        prompt = rec.get("prompt_tokens") or 0
+        cached = min(rec.get("reused") or 0, prompt)
+        prompt_ms = rec.get("prompt_ms") or 0
+        output = rec.get("output_tokens") or 0
+        finish = rec.get("finish")
+        row = self._row(rec["id"], start)
+        row.update({
+            "status": "cancelled" if finish in self.FAILED else "completed",
+            "finish_reason": finish,
+            "end_time": end, "end_time_str": local_time_str(end),
+            "prompt_tokens": prompt, "completion_tokens": output,
+            "total_tokens": prompt + output, "cached_tokens": cached,
+            # `reused` is None when the engine never reported on the request.
+            "cache_hit_pct": round(100.0 * cached / prompt, 1)
+            if prompt and rec.get("reused") is not None else None,
+            "ttft_ms": round(1000 * (rec.get("first_engine_token_s") or 0), 1),
+            "prompt_eval_ms": prompt_ms,
+            "prompt_tps": round(1000 * (prompt - cached) / prompt_ms, 1)
+            if prompt_ms else 0,
+            "eval_ms": rec.get("decode_ms") or 0,
+            "gen_tps": rec.get("decode_tok_s") or 0,
+            "total_ms": round(1000 * (rec.get("duration_s") or 0), 1),
+        })
+        return row
+
+    def _live_rows(self, raw):
+        live = raw["live"]
+        running = [(f"slot {s.get('slot', 0)}", s)
+                   for s in live.get("slots") or [] if s.get("state") != "idle"]
+        # A request running alone is outside the slots; only the top level
+        # describes it.
+        if not running and live.get("state") in ("reading", "generating"):
+            running = [("slot 0", live)]
+        now = raw.get("time") or time.time()
+        rows = {}
+        for task_id, src in running:
+            start = now - (src.get("elapsed_s") or 0)
+            old = self.live.get(task_id)
+            # Elapsed time is rounded: keep the start (and so the row's
+            # identity in the UI) steady while it is the same request.
+            if old and abs(old["start_time"] - start) < 1.5:
+                start = old["start_time"]
+            prompt = src.get("prompt_tokens") or 0
+            generated = src.get("generated") or 0
+            row = self._row(task_id, start)
+            row.update({"prompt_tokens": prompt,
+                        "completion_tokens": generated})
+            if generated:
+                row.update(phase="generating", prefill_pct=100,
+                           gen_tps=src.get("tok_s") or 0)
+            elif prompt:
+                read = min(src.get("prompt_read") or 0, prompt)
+                row.update(phase="prefill",
+                           prefill_pct=int(round(100.0 * read / prompt)))
+            rows[task_id] = row
+        return rows
+
+    def _slots(self, raw):
+        n_ctx = (raw.get("engine") or {}).get("max_context") or 0
+        slots = []
+        for s in raw["live"].get("slots") or [{"slot": 0}]:
+            row = self.live.get(f"slot {s.get('slot', 0)}")
+            used = (row["prompt_tokens"] + row["completion_tokens"]
+                    if row else s.get("held_tokens") or 0)
+            slots.append({
+                "id": s.get("slot", 0), "is_processing": row is not None,
+                # Ties the slot to its row for prune_inactive_requests().
+                "id_task": row["task_id"] if row else -1,
+                "n_ctx": n_ctx, "kv_used": used,
+                "kv_pct": round(100.0 * used / n_ctx, 1) if n_ctx else 0,
+                "cache_hit_pct": None,
+            })
+        return slots
+
+    def update(self, raw):
+        """Apply one scrape; returns True when the dashboard should redraw."""
+        fresh = [rec for rec in reversed(raw.get("requests") or [])
+                 if rec.get("id") and rec["id"] not in self.seen]
+        for rec in fresh:
+            self.seen[rec["id"]] = True
+            self.state.add_request(self._finished_row(rec))
+        while len(self.seen) > self.SEEN_MAX:
+            del self.seen[next(iter(self.seen))]
+        had_live = bool(self.live)
+        rows = self._live_rows(raw)
+        for task_id in set(self.live) - set(rows):
+            self.state.remove_active_request(task_id)
+        self.live = rows
+        for row in rows.values():
+            self.state.add_active_request(row)
+        self.state.set_slots(self._slots(raw))
+        n_ctx = (raw.get("engine") or {}).get("max_context")
+        if n_ctx:
+            self.state.set_runtime(n_ctx)
+        return bool(fresh or rows or had_live)
+
+    def clear(self):
+        """The engine is gone: drop the rows it can no longer finish."""
+        for task_id in self.live:
+            self.state.remove_active_request(task_id)
+        self.live = {}
+        self.state.set_slots([])
+
+
+strata_tracker = StrataTracker()
+
+
 def poll_metrics(monitor_port):
     """Scrape the model server's /metrics endpoint.
 
     llama.cpp only serves /metrics under debug mode (else it 404s →
     available=False, so the dashboard hints at the preset). vLLM serves a richer
     /metrics unconditionally but in its own dialect, so the engine (derived from
-    the live model_info) selects the summarizer.
+    the live model_info) selects the summarizer. Strata answers with JSON that
+    also describes each request; it is recognized by its payload.
     """
     url = f"http://127.0.0.1:{monitor_port}/metrics"
     last_sig = None
@@ -3967,6 +4166,22 @@ def poll_metrics(monitor_port):
                     state.set_metrics({"available": False, "engine": "vllm"})
             time.sleep(METRICS_POLL_INTERVAL)
             continue
+        strata = parse_strata_metrics(text)
+        if strata:
+            if strata_tracker.missed_requests(strata):
+                strata = (parse_strata_metrics(fetch_text(url + "?requests=all"))
+                          or strata)
+            metrics = summarize_strata_metrics(strata)
+            sig = (metrics["queued"], metrics["processing"])
+            changed = strata_tracker.update(strata)
+            state.set_metrics(metrics)
+            if changed or sig != last_sig:
+                last_sig = sig
+                state.notify_subscribers()
+            time.sleep(METRICS_POLL_INTERVAL)
+            continue
+        if state.metrics.get("engine") == "strata":
+            strata_tracker.clear()
         values = parse_prometheus(text) if text else {}
         if values:
             metrics = summarize_metrics(values)
@@ -4075,7 +4290,10 @@ def poll_slots(monitor_port):
     base = f"http://127.0.0.1:{monitor_port}"
     while True:
         # Re-checked each tick so an engine switch self-corrects mid-stream.
-        if not should_poll_llama_endpoints(state.model_info):
+        # Strata's /slots has no task ids or progress, so its slots come from
+        # /metrics (StrataTracker) and must not be overwritten here.
+        if (not should_poll_llama_endpoints(state.model_info)
+                or state.metrics.get("engine") == "strata"):
             time.sleep(SLOTS_POLL_INTERVAL)
             continue
         if not state.n_ctx:
@@ -5159,30 +5377,30 @@ ctlPost(adhoc?'/observer/api/switch':'/observer/api/install',body).then(()=>{doc
 function renderLastStart(d){let ls=d.last_start||{};let sumEl=document.getElementById('lastStartSummary');let logEl=document.getElementById('lastStartLog');if(!sumEl||!logEl)return;if(!ls.started_at){sumEl.innerHTML='<span class="label">No model start recorded yet.</span>';logEl.innerHTML='';return}let icon=ls.ok===true?'✓':(ls.ok===false?'✗':'⏳');let variant=ls.variant||'?';let preset=ls.preset||'?';let cacheLabel=ls.cache_ram?'on':'off';let endAt=ls.finished_at||Date.now()/1000;let dur=endAt-ls.started_at;let dm=Math.floor(dur/60);let ds=Math.floor(dur%60);let durStr=dm>0?`${dm}m ${ds}s`:`${ds}s`;let cls=ls.ok===true?'good':(ls.ok===false?'critical':'hot');sumEl.innerHTML=`<span class="${cls}">${icon} ${esc(variant)} · mode ${esc(preset)} · cache ${cacheLabel} · ${durStr}</span>`;let lines=ls.log||[];if(!lines.length){logEl.innerHTML='<div class="label" style="padding:4px 0">No log captured yet.</div>';return}let html=lines.map(l=>`<div class="log-line">${esc(l)}</div>`).join('');logEl.innerHTML=html;logEl.scrollTop=logEl.scrollHeight}
 function renderModelInfoFromState(){if(lastRenderData)renderModelInfo(lastRenderData)}
 function renderMetrics(d){let m=d.metrics||{};let el=document.getElementById('metricsInfo');let q=document.getElementById('queued');
-let vllm=m.engine==='vllm';
-if(!m.available){q.textContent='-';q.className='summary-value';el.innerHTML='<div class="row"><span class="label">'+(vllm?'vLLM /metrics not reachable yet — model may still be loading':'/metrics disabled — restart with debug mode to enable')+'</span></div>';return}
+let vllm=m.engine==='vllm',strata=m.engine==='strata';let mi=d.model_info||{};let launcher=!!mi.container&&!(mi.command||[]).length;
+if(!m.available){q.textContent='-';q.className='summary-value';el.innerHTML='<div class="row"><span class="label">'+(vllm||launcher?(vllm?'vLLM ':'')+'/metrics not reachable yet — model may still be loading':'/metrics disabled — restart with debug mode to enable')+'</span></div>';return}
 q.textContent=m.queued??'-';q.className='summary-value '+((m.queued||0)>0?'hot':'');
 let rows='';
 rows+=infoRow('Running / waiting',`${m.processing??'-'} / ${(m.queued||0)>0?`<span class="hot">${m.queued}</span>`:m.queued??'-'}`,vllm?'num_requests_running / num_requests_waiting':'requests_processing / requests_deferred — queued means all slots are busy');
 let tpsNote=vllm?'throughput over the last scrape interval (derived from token counters)':'server-lifetime average';
-if(m.prompt_tps_avg!=null)rows+=infoRow('Prompt t/s',Number(m.prompt_tps_avg).toFixed(1),tpsNote+' prompt processing throughput'+(vllm?' — computed tokens only, prefix-cache hits excluded':''));
+if(m.prompt_tps_avg!=null)rows+=infoRow('Prompt t/s',Number(m.prompt_tps_avg).toFixed(1),tpsNote+' prompt processing throughput'+(vllm||strata?' — computed tokens only, prefix-cache hits excluded':''));
 if(m.gen_tps_avg!=null)rows+=infoRow('Gen t/s',Number(m.gen_tps_avg).toFixed(1),tpsNote+' generation throughput');
 if(vllm&&m.prompt_tps_session_avg!=null)rows+=infoRow('Prompt t/s (session avg)',Number(m.prompt_tps_session_avg).toFixed(1),'token-weighted average over scrape intervals with prompt activity since model start — computed tokens only, prefix-cache hits excluded');
 if(vllm&&m.gen_tps_session_avg!=null)rows+=infoRow('Gen t/s (session avg)',Number(m.gen_tps_session_avg).toFixed(1),'token-weighted average over scrape intervals with generation activity since model start');
-if(m.prompt_tokens_total!=null)rows+=infoRow('Prompt tokens',Number(m.prompt_tokens_total).toLocaleString()+(m.prompt_seconds_total!=null?` <span class="label">(${Number(m.prompt_seconds_total).toFixed(0)}s)</span>`:''),vllm?'all prompt tokens received, cached or not':'');
-if(vllm&&m.prompt_tokens_cached_total!=null&&m.prompt_tokens_computed_total!=null)rows+=infoRow('Prompt tokens computed',Number(m.prompt_tokens_computed_total).toLocaleString()+` <span class="label">(${Number(m.prompt_tokens_cached_total).toLocaleString()} cached)</span>`,'prompt tokens that actually went through prefill vs. served from the prefix cache');
+if(m.prompt_tokens_total!=null)rows+=infoRow('Prompt tokens',Number(m.prompt_tokens_total).toLocaleString()+(m.prompt_seconds_total!=null?` <span class="label">(${Number(m.prompt_seconds_total).toFixed(0)}s)</span>`:''),vllm||strata?'all prompt tokens received, cached or not':'');
+if((vllm||strata)&&m.prompt_tokens_cached_total!=null&&m.prompt_tokens_computed_total!=null)rows+=infoRow('Prompt tokens computed',Number(m.prompt_tokens_computed_total).toLocaleString()+` <span class="label">(${Number(m.prompt_tokens_cached_total).toLocaleString()} cached)</span>`,'prompt tokens that actually went through prefill vs. served from the prefix cache');
 if(m.gen_tokens_total!=null)rows+=infoRow('Generated tokens',Number(m.gen_tokens_total).toLocaleString()+(m.gen_seconds_total!=null?` <span class="label">(${Number(m.gen_seconds_total).toFixed(0)}s)</span>`:''));
 if(m.decode_calls_total!=null)rows+=infoRow('Decode calls',Number(m.decode_calls_total).toLocaleString());
 if(m.busy_slots_per_decode!=null)rows+=infoRow('Busy slots / decode',Number(m.busy_slots_per_decode).toFixed(2));
 if(m.kv_cache_usage_ratio!=null)rows+=infoRow('KV cache usage',(100*m.kv_cache_usage_ratio).toFixed(1)+'%');
-if(vllm){
-if(m.prefix_cache_hit_pct!=null)rows+=infoRow('Prefix cache hit',Number(m.prefix_cache_hit_pct).toFixed(1)+'%','prefix_cache_hits_total / prefix_cache_queries_total (cumulative since engine start)');
+if(vllm||strata){
+if(m.prefix_cache_hit_pct!=null)rows+=infoRow('Prefix cache hit',Number(m.prefix_cache_hit_pct).toFixed(1)+'%','prompt tokens served from the prefix cache (cumulative since engine start)');
 let cacheWin=recentCacheHit(d,300);if(cacheWin!=null)rows+=infoRow('Prefix cache hit (5m)',cacheWin.toFixed(1)+'%','counter deltas summed over the last 5 minutes of scrapes');
 if(m.spec_accept_pct!=null)rows+=infoRow('Spec-decode acceptance',Number(m.spec_accept_pct).toFixed(1)+'%','accepted / drafted speculative tokens');
 if(m.avg_ttft_ms!=null)rows+=infoRow('Avg TTFT',Number(m.avg_ttft_ms).toFixed(0)+' ms','time_to_first_token histogram mean');
 if(m.avg_tpot_ms!=null)rows+=infoRow('Avg time / output tok',Number(m.avg_tpot_ms).toFixed(1)+' ms','request_time_per_output_token histogram mean');
 if(m.avg_e2e_ms!=null)rows+=infoRow('Avg e2e latency',(m.avg_e2e_ms/1000).toFixed(2)+' s','e2e_request_latency histogram mean');
-if(m.requests_total!=null){let br=m.success_by_reason||{};let parts=Object.keys(br).filter(k=>br[k]>0).map(k=>`${esc(k)}: ${br[k]}`).join(', ');rows+=infoRow('Completed',Number(m.requests_total).toLocaleString()+(parts?` <span class="label">(${parts})</span>`:''),'request_success_total by finish reason')}
+if(m.requests_total!=null){let br=m.success_by_reason||{};let parts=Object.keys(br).filter(k=>br[k]>0).map(k=>`${esc(k)}: ${br[k]}`).join(', ');rows+=infoRow('Completed',Number(m.requests_total).toLocaleString()+(parts?` <span class="label">(${parts})</span>`:''),vllm?'request_success_total by finish reason':'requests finished since engine start, failed ones included')}
 if(m.preemptions_total)rows+=infoRow('Preemptions',Number(m.preemptions_total).toLocaleString(),'num_preemptions_total — requests evicted under KV pressure');
 }
 el.innerHTML=rows}
@@ -5394,16 +5612,16 @@ function renderCaseFans(fans){var card=document.getElementById('caseFanCard');if
 (showDuty?('<div class="row"><span class="label">Duty</span><span class="value" id="cfval-'+i+'">'+dutyTxt+'</span></div>'+ctrl):'')+
 '<div class="row"><span class="label">Source</span><span class="value" style="font-weight:500;color:var(--dim)">'+src+'</span></div></div>'}).join('');
 grid.querySelectorAll('input.cf-slider').forEach(function(sl){sl.addEventListener('input',function(){caseFanFreezeUntil=Date.now()+3000;var lab=document.getElementById('cfval-'+sl.dataset.idx);if(lab)lab.textContent=sl.value+'%';});sl.addEventListener('change',function(){setCaseFanDuty(sl.dataset.fan,sl.value,sl.dataset.idx);});});}
-function renderSummary(d){let m=d.metrics||{};let vllm=m.engine==='vllm';let activeEl=document.getElementById('active');let requestsEl=document.getElementById('requests');let gpuTempEl=document.getElementById('gpuTemp');let memTempEl=document.getElementById('memTemp');let avgTpsEl=document.getElementById('avgTps');activeEl.textContent=vllm?(m.processing??0):d.active_count;requestsEl.textContent=vllm?Number(m.requests_total||0).toLocaleString():(d.requests||[]).length;if(d.gpu_stats&&d.gpu_stats.length){let g=d.gpu_stats[0];gpuTempEl.textContent=`${g.temp_c}°C`;gpuTempEl.className='summary-value '+cls(g.temp_c);memTempEl.textContent=g.mem_temp_c>=0?`${g.mem_temp_c}°C`:'N/A';memTempEl.className='summary-value '+cls(g.mem_temp_c)}let done=(d.requests||[]).filter(r=>r.status==='completed'&&r.gen_tps>0);avgTpsEl.textContent=done.length?(done.reduce((s,r)=>s+r.gen_tps,0)/done.length).toFixed(1):(m.gen_tps_session_avg!=null?Number(m.gen_tps_session_avg).toFixed(1):'0');let doneP=(d.requests||[]).filter(r=>r.status==='completed'&&r.prompt_tps>0);let avgPromptEl=document.getElementById('avgPromptTps');
+function renderSummary(d){let m=d.metrics||{};let vllm=m.engine==='vllm';let activeEl=document.getElementById('active');let requestsEl=document.getElementById('requests');let gpuTempEl=document.getElementById('gpuTemp');let memTempEl=document.getElementById('memTemp');let avgTpsEl=document.getElementById('avgTps');activeEl.textContent=(vllm||m.engine==='strata')?(m.processing??0):d.active_count;requestsEl.textContent=(vllm||m.engine==='strata')?Number(m.requests_total||0).toLocaleString():(d.requests||[]).length;if(d.gpu_stats&&d.gpu_stats.length){let g=d.gpu_stats[0];gpuTempEl.textContent=`${g.temp_c}°C`;gpuTempEl.className='summary-value '+cls(g.temp_c);memTempEl.textContent=g.mem_temp_c>=0?`${g.mem_temp_c}°C`:'N/A';memTempEl.className='summary-value '+cls(g.mem_temp_c)}let done=(d.requests||[]).filter(r=>r.status==='completed'&&r.gen_tps>0);avgTpsEl.textContent=done.length?(done.reduce((s,r)=>s+r.gen_tps,0)/done.length).toFixed(1):(m.gen_tps_session_avg!=null?Number(m.gen_tps_session_avg).toFixed(1):'0');let doneP=(d.requests||[]).filter(r=>r.status==='completed'&&r.prompt_tps>0);let avgPromptEl=document.getElementById('avgPromptTps');
 // vLLM: use the engine's counters (computed tokens only, same figure as the
 // Server Metrics session avg) so the two cards agree; the per-request mean is
 // TTFT-based and unweighted, and rows without cache attribution overstate it.
-avgPromptEl.textContent=(vllm&&m.prompt_tps_session_avg!=null)?Number(m.prompt_tps_session_avg).toFixed(1):doneP.length?(doneP.reduce((s,r)=>s+r.prompt_tps,0)/doneP.length).toFixed(1):(m.prompt_tps_session_avg!=null?Number(m.prompt_tps_session_avg).toFixed(1):'-');
+avgPromptEl.textContent=((vllm||m.engine==='strata')&&m.prompt_tps_session_avg!=null)?Number(m.prompt_tps_session_avg).toFixed(1):doneP.length?(doneP.reduce((s,r)=>s+r.prompt_tps,0)/doneP.length).toFixed(1):(m.prompt_tps_session_avg!=null?Number(m.prompt_tps_session_avg).toFixed(1):'-');
 avgPromptEl.title=vllm?'computed prompt tokens per second, prefix-cache hits excluded (engine counters, session average)':''}
 function renderSlots(d){let slots=d.slots||[];let nctx=d.n_ctx||0;document.getElementById('slotInfo').innerHTML=slots.length?slots.map(s=>{let hit=(s.cache_hit_pct==null)?'-':s.cache_hit_pct+'%';let badge=s.is_processing?'<span class="status processing">busy</span>':'<span class="status completed">idle</span>';return `<div class="gpu-card"><div class="gpu-name">Slot ${s.id} ${badge}</div>
 <div class="row"><span class="label">Context</span><span class="value ${cls(s.kv_pct)}">${(s.kv_used||0).toLocaleString()} / ${(s.n_ctx||nctx).toLocaleString()} (${s.kv_pct}%)</span></div><div class="bar"><div class="fill mem" style="width:${pct(s.kv_pct,100)}%"></div></div>
 <div class="row"><span class="label">Prompt cache hit</span><span class="value">${hit}</span></div><div class="bar"><div class="fill fan" style="width:${s.cache_hit_pct||0}%"></div></div>
-<div class="row"><span class="label">Cached / reproc.</span><span class="value">${(s.cache_tokens||0).toLocaleString()} / ${(s.processed_tokens||0).toLocaleString()}</span></div></div>`}).join(''):'<div class="row"><span class="label">No slot data</span></div>'}
+${s.cache_tokens==null?'':`<div class="row"><span class="label">Cached / reproc.</span><span class="value">${(s.cache_tokens||0).toLocaleString()} / ${(s.processed_tokens||0).toLocaleString()}</span></div>`}</div>`}).join(''):'<div class="row"><span class="label">No slot data</span></div>'}
 function formatDuration(ms){if(!ms&&ms!==0)return '-';ms=Number(ms);if(!Number.isFinite(ms))return '-';if(ms>=60000)return (ms/60000).toFixed(ms>=600000?1:2)+' min';if(ms>=1000)return (ms/1000).toFixed(ms>=10000?1:2)+' sec';return ms.toFixed(0)+' ms'}
 function formatPhaseDuration(ms){return Number(ms)>0?formatDuration(ms):'-'}
 function liveElapsed(r){return formatDuration(Date.now()-(r.start_time||0)*1000)}
@@ -5415,17 +5633,17 @@ function rowAttrs(r){let k=requestKey(r);requestRowsByKey[k]=r;return ` role="bu
 function detailField(label,value){if(value===undefined||value===null||value==='')return '';return `<div class="row"><span class="label">${label}</span><span class="value">${esc(value)}</span></div>`}
 function renderMessages(messages){if(!messages||!messages.length)return '<div class="label">No request body captured. Restart with debug mode to log messages.</div>';return messages.map(m=>`<div class="message-card"><div class="message-role">${esc(m.role||'message')}${m.name?' · '+esc(m.name):''}</div><div class="prewrap">${esc(m.content||'')}</div></div>`).join('')}
 function renderRequestDetail(r){let meta='';meta+=detailField('Status',r.status);meta+=detailField('Task',r.task_id);meta+=detailField('Group',r.request_group_label);meta+=detailField('Group id',r.request_group_id);meta+=detailField('Model',r.request_model||r.model);meta+=detailField('Messages',r.request_message_count);meta+=detailField('Tools',r.request_tools_count);meta+=detailField('Response format',r.request_has_response_format?'yes':'');meta+=detailField('Stream',r.request_stream?'yes':'');meta+=detailField('Finish reason',r.response_finish_reason||r.finish_reason);
-let vllm=!!r.request_id;
-if(vllm){meta+=detailField('Max tokens',r.max_tokens);meta+=detailField('Temperature',r.temperature);meta+=detailField('Output tokens',r.completion_tokens);meta+=detailField('TTFT',r.ttft_ms?Math.round(r.ttft_ms)+' ms':'');meta+=detailField('Gen t/s',r.gen_tps?Number(r.gen_tps).toFixed(1):'');meta+=detailField('Latency',r.total_ms?formatDuration(r.total_ms):'')}
-let out=r.response_output?`<div class="prewrap">${esc(r.response_output)}</div>`:`<div class="label">${vllm?'No output captured — enable debug mode (--enable-log-outputs) to log responses.':'No response body captured yet. Non-streaming responses require debug logs.'}</div>`;
+let vllm=!!r.request_id,strata=r.engine==='strata';
+if(vllm||strata){meta+=detailField('Max tokens',r.max_tokens);meta+=detailField('Temperature',r.temperature);meta+=detailField('Output tokens',r.completion_tokens);meta+=detailField('TTFT',r.ttft_ms?Math.round(r.ttft_ms)+' ms':'');meta+=detailField('Gen t/s',r.gen_tps?Number(r.gen_tps).toFixed(1):'');meta+=detailField('Latency',r.total_ms?formatDuration(r.total_ms):'')}
+let out=r.response_output?`<div class="prewrap">${esc(r.response_output)}</div>`:`<div class="label">${strata?'Strata reports request stats only, not the reply text.':vllm?'No output captured — enable debug mode (--enable-log-outputs) to log responses.':'No response body captured yet. Non-streaming responses require debug logs.'}</div>`;
 let rawReq=r.request_detail_json?`<details><summary class="label" style="cursor:pointer;padding:8px 0">raw request JSON</summary><div class="prewrap">${esc(r.request_detail_json)}</div></details>`:'';
 let rawResp=r.response_detail_json?`<details><summary class="label" style="cursor:pointer;padding:8px 0">raw response JSON</summary><div class="prewrap">${esc(r.response_detail_json)}</div></details>`:'';
 let summary=r.request_session_summary?`<div class="session-summary"><div class="message-role">Session</div><div class="prewrap">${esc(r.request_session_summary)}</div></div>`:'';
-let reqBody=(vllm&&!(r.request_messages&&r.request_messages.length))?'<div class="label">Prompt not logged — restart with debug mode to enable request-logger DEBUG logging.</div>':renderMessages(r.request_messages);
+let reqBody=strata?'<div class="label">Strata reports request stats only, not the prompt.</div>':(vllm&&!(r.request_messages&&r.request_messages.length))?'<div class="label">Prompt not logged — restart with debug mode to enable request-logger DEBUG logging.</div>':renderMessages(r.request_messages);
 return `<div class="detail-grid"><div class="detail-section"><h3>Request</h3>${meta}${summary}${reqBody}${rawReq}</div><div class="detail-section"><h3>Output</h3>${out}${rawResp}</div></div>`}
 function openRequestDetail(key){let r=requestRowsByKey[key];if(!r)return;document.getElementById('requestModalTitle').textContent=`Request ${r.task_id??''} · ${r.status||'processing'}`;document.getElementById('requestModalBody').innerHTML=renderRequestDetail(r);document.getElementById('requestModal').classList.add('open')}
 function closeRequestDetail(){document.getElementById('requestModal').classList.remove('open')}
-function renderRequests(reqs,active){requestRowsByKey={};let head='<div class="request-row request-head"><span>Status</span><span>Time</span><span>Group</span><span>PT</span><span>Cache</span><span>TTFT</span><span>P t/s</span><span>P time</span><span>G t/s</span><span>GT</span><span>G time</span><span>Total</span></div>';let act=(active||[]).slice().reverse();let actRows=act.map(r=>{let phase=r.phase==='generating'?'generating':(r.phase==='prefill'?'prefill':'processing');let ptime=r.phase==='prefill'?`<div class="bar" title="${r.prefill_pct||0}%"><div class="fill" style="width:${r.prefill_pct||0}%"></div></div>`:'-';return `<div class="request-row live"${rowAttrs(r)}>${statusCell(r,phase)}<span>${r.start_time_str||'--'}</span>${groupCell(r)}<span>${r.prompt_tokens||0}</span>${cacheCell(r)}<span>${formatPhaseDuration(r.ttft_ms)}</span><span>${r.prompt_tps?Number(r.prompt_tps).toFixed(1):'-'}</span><span>${ptime}</span><span>-</span><span>${r.completion_tokens||0}</span><span>-</span><span>${liveElapsed(r)}</span></div>`}).join('');let recent=reqs.slice(-40).reverse();let doneRows=recent.map(r=>`<div class="request-row"${rowAttrs(r)}>${statusCell(r,r.status)}<span>${r.end_time_str||r.start_time_str||'--'}</span>${groupCell(r)}<span>${r.prompt_tokens||0}</span>${cacheCell(r)}<span>${formatPhaseDuration(r.ttft_ms)}</span><span>${r.prompt_tps?Number(r.prompt_tps).toFixed(1):'-'}</span><span>${formatPhaseDuration(r.prompt_eval_ms)}</span><span>${r.gen_tps?Number(r.gen_tps).toFixed(1):'-'}</span><span>${r.completion_tokens||0}</span><span>${formatPhaseDuration(r.eval_ms)}</span><span>${formatDuration(r.total_ms||r.elapsed_ms)}</span></div>`).join('');let body=actRows+doneRows;let vllm=((lastRenderData||{}).metrics||{}).engine==='vllm';let empty=vllm?'<div class="request-row"><span class="label">No request rows yet — pick debug mode and Restart model to enable vLLM request logging.</span></div>':'<div class="request-row"><span class="label">No requests yet</span></div>';document.getElementById('requestList').innerHTML=head+(body||empty)}
+function renderRequests(reqs,active){requestRowsByKey={};let head='<div class="request-row request-head"><span>Status</span><span>Time</span><span>Group</span><span>PT</span><span>Cache</span><span>TTFT</span><span>P t/s</span><span>P time</span><span>G t/s</span><span>GT</span><span>G time</span><span>Total</span></div>';let act=(active||[]).slice().reverse();let actRows=act.map(r=>{let phase=r.phase==='generating'?'generating':(r.phase==='prefill'?'prefill':'processing');let ptime=r.phase==='prefill'?`<div class="bar" title="${r.prefill_pct||0}%"><div class="fill" style="width:${r.prefill_pct||0}%"></div></div>`:'-';return `<div class="request-row live"${rowAttrs(r)}>${statusCell(r,phase)}<span>${r.start_time_str||'--'}</span>${groupCell(r)}<span>${r.prompt_tokens||0}</span>${cacheCell(r)}<span>${formatPhaseDuration(r.ttft_ms)}</span><span>${r.prompt_tps?Number(r.prompt_tps).toFixed(1):'-'}</span><span>${ptime}</span><span>${r.gen_tps?Number(r.gen_tps).toFixed(1):'-'}</span><span>${r.completion_tokens||0}</span><span>-</span><span>${liveElapsed(r)}</span></div>`}).join('');let recent=reqs.slice(-40).reverse();let doneRows=recent.map(r=>`<div class="request-row"${rowAttrs(r)}>${statusCell(r,r.status)}<span>${r.end_time_str||r.start_time_str||'--'}</span>${groupCell(r)}<span>${r.prompt_tokens||0}</span>${cacheCell(r)}<span>${formatPhaseDuration(r.ttft_ms)}</span><span>${r.prompt_tps?Number(r.prompt_tps).toFixed(1):'-'}</span><span>${formatPhaseDuration(r.prompt_eval_ms)}</span><span>${r.gen_tps?Number(r.gen_tps).toFixed(1):'-'}</span><span>${r.completion_tokens||0}</span><span>${formatPhaseDuration(r.eval_ms)}</span><span>${formatDuration(r.total_ms||r.elapsed_ms)}</span></div>`).join('');let body=actRows+doneRows;let vllm=((lastRenderData||{}).metrics||{}).engine==='vllm';let empty=vllm?'<div class="request-row"><span class="label">No request rows yet — pick debug mode and Restart model to enable vLLM request logging.</span></div>':'<div class="request-row"><span class="label">No requests yet</span></div>';document.getElementById('requestList').innerHTML=head+(body||empty)}
 function renderDockerLogs(d){let logs=d.docker_logs||[];let el=document.getElementById('dockerLogs');if(!el)return;if(!logs.length){el.innerHTML='<div class="label" style="padding:8px 0">No docker logs yet</div>';return}let html=logs.map(l=>`<div class="log-line">${esc(l)}</div>`).join('');el.innerHTML=html;let container=el;if(container._autoScroll){container.scrollTop=container.scrollHeight}}
 function renderGpuHistory(d){
 let card=document.getElementById('gpuHistoryCard');

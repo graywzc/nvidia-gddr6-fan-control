@@ -2447,6 +2447,142 @@ class EngineDetectTests(unittest.TestCase):
         self.assertIsNone(aipc_observer.infer_engine(None))
 
 
+def _strata_record(rid="r1", **over):
+    """A finished request as Strata 0.2.40 lists it under /metrics."""
+    return {"id": rid, "time": 1000.0, "duration_s": 0.6, "finish": "stop",
+            "prompt_tokens": 154, "reused": 138, "output_tokens": 127,
+            "first_engine_token_s": 0.035, "prompt_ms": 35.2,
+            "decode_ms": 585.8, "decode_tok_s": 216.8, **over}
+
+
+def _strata_payload(live=None, requests=(), **over):
+    return {
+        "engine": {"max_context": 262144}, "time": 2000.0,
+        "live": {"state": "idle", "queued": 0, "running": 0, "waiting": 0,
+                 "slots": [{"slot": 0, "state": "idle", "held_tokens": 0}],
+                 **(live or {})},
+        "requests": list(requests), "requests_kept": len(requests),
+        "totals": {"requests": 4, "prompt_tokens": 609, "reused": 138,
+                   "output_tokens": 225, "prompt_ms": 2143.2,
+                   "decode_ms": 1175.8, "drafts_offered": 480,
+                   "drafts_accepted": 191},
+        **over}
+
+
+# A request running alone sits outside the slots.
+STRATA_SOLO = {"state": "generating", "running": 1, "outside_slots": 1,
+               "prompt_tokens": 1000, "generated": 529, "elapsed_s": 10.0,
+               "tok_s": 52.1}
+
+
+class StrataMetricsTests(unittest.TestCase):
+    def setUp(self):
+        self.state = aipc_observer.ObserverState()
+        self.tracker = aipc_observer.StrataTracker(self.state)
+
+    def test_only_strata_payloads_are_recognized(self):
+        parse = aipc_observer.parse_strata_metrics
+        self.assertIsNotNone(parse(json.dumps(_strata_payload())))
+        for other in (None, "", "llamacpp:requests_processing 1\n",
+                      "{broken", "[]", '{"error": {"message": "x"}}'):
+            self.assertIsNone(parse(other), other)
+
+    def test_totals_become_session_averages(self):
+        m = aipc_observer.summarize_strata_metrics(_strata_payload())
+        self.assertEqual(m["prompt_tokens_computed_total"], 471)
+        self.assertEqual(m["prompt_tps_session_avg"], 219.8)
+        self.assertEqual(m["gen_tps_session_avg"], 191.4)
+        self.assertEqual(m["prefix_cache_hit_pct"], 22.7)
+        self.assertEqual(m["spec_accept_pct"], 39.8)
+        self.assertEqual(m["requests_total"], 4)
+
+    def test_fresh_server_has_no_averages(self):
+        m = aipc_observer.summarize_strata_metrics(_strata_payload(totals={}))
+        self.assertTrue(m["available"])
+        self.assertNotIn("gen_tps_avg", m)
+
+    def test_waiting_request_counts_as_queued_not_running(self):
+        m = aipc_observer.summarize_strata_metrics(_strata_payload(
+            {"state": "reading", "running": 2, "waiting": 1}))
+        self.assertEqual((m["processing"], m["queued"]), (1, 1))
+
+    def test_finished_request_becomes_one_row(self):
+        raw = _strata_payload(requests=[_strata_record()])
+        self.assertTrue(self.tracker.update(raw))
+        self.assertFalse(self.tracker.update(raw))
+        (row,) = self.state.requests
+        self.assertEqual(row["status"], "completed")
+        self.assertEqual(row["ttft_ms"], 35.0)
+        self.assertEqual(row["cache_hit_pct"], 89.6)
+        # Only the 16 tokens that were not cached count.
+        self.assertEqual(row["prompt_tps"], 454.5)
+        self.assertEqual(row["gen_tps"], 216.8)
+        self.assertEqual(row["total_ms"], 600.0)
+
+    def test_failed_request_with_no_timings(self):
+        self.tracker.update(_strata_payload(requests=[_strata_record(
+            finish="error", reused=None, output_tokens=0, prompt_ms=None,
+            first_engine_token_s=None, decode_ms=None, decode_tok_s=None)]))
+        (row,) = self.state.requests
+        self.assertEqual(row["status"], "cancelled")
+        self.assertEqual(row["finish_reason"], "error")
+        self.assertIsNone(row["cache_hit_pct"])
+
+    def test_rows_are_added_oldest_first(self):
+        self.tracker.update(_strata_payload(
+            requests=[_strata_record("new"), _strata_record("old")]))
+        self.assertEqual([r["id"] for r in self.state.requests],
+                         ["old", "new"])
+
+    def test_full_list_is_wanted_only_when_requests_fell_off(self):
+        raw = _strata_payload(requests=[_strata_record("a")], requests_kept=40)
+        self.assertTrue(self.tracker.missed_requests(raw))
+        self.tracker.update(raw)
+        self.assertFalse(self.tracker.missed_requests(raw))
+        self.assertFalse(self.tracker.missed_requests(_strata_payload()))
+
+    def test_live_request_keeps_its_identity_then_goes_away(self):
+        self.tracker.update(_strata_payload(STRATA_SOLO))
+        (row,) = self.state.active_requests.values()
+        self.assertEqual(row["phase"], "generating")
+        self.assertEqual(row["completion_tokens"], 529)
+        start = row["start_time"]
+        self.tracker.update(_strata_payload(
+            {**STRATA_SOLO, "elapsed_s": 12.1}, time=2002.0))
+        (row,) = self.state.active_requests.values()
+        self.assertEqual(row["start_time"], start)
+        # The next request in the same slot is a different one.
+        self.tracker.update(_strata_payload(
+            {**STRATA_SOLO, "elapsed_s": 0.5}, time=2020.0))
+        (row,) = self.state.active_requests.values()
+        self.assertNotEqual(row["start_time"], start)
+        self.assertTrue(self.tracker.update(_strata_payload()))
+        self.assertEqual(self.state.active_requests, {})
+
+    def test_prompt_read_shows_prefill_progress(self):
+        self.tracker.update(_strata_payload({
+            "state": "reading", "running": 1, "slots": [
+                {"slot": 0, "state": "reading", "prompt_tokens": 1000,
+                 "prompt_read": 250, "generated": 0, "elapsed_s": 1}]}))
+        (row,) = self.state.active_requests.values()
+        self.assertEqual((row["phase"], row["prefill_pct"]), ("prefill", 25))
+
+    def test_running_request_blocks_a_restart(self):
+        # Long-running, so only its slot proves it is not a ghost row.
+        self.tracker.update(_strata_payload(STRATA_SOLO, time=time.time()))
+        (slot,) = self.state.slots
+        self.assertTrue(slot["is_processing"])
+        self.assertEqual(slot["kv_used"], 1529)
+        with self.assertRaises(RuntimeError):
+            aipc_observer.check_restart_allowed(self.state)
+
+    def test_clear_drops_live_rows_when_the_engine_is_gone(self):
+        self.tracker.update(_strata_payload(STRATA_SOLO))
+        self.tracker.clear()
+        self.assertEqual(self.state.active_requests, {})
+        self.assertEqual(self.state.slots, [])
+
+
 class VllmMetricsTests(unittest.TestCase):
     def test_maps_core_gauges_and_engine_marker(self):
         m = aipc_observer.summarize_vllm_metrics(VLLM_METRICS_SAMPLE)
