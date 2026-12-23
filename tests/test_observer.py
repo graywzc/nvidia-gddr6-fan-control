@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Tests for integrated aipc observer request parsing."""
 
+import http.server
 import io
 import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -3694,6 +3696,184 @@ class BootModelOnceTests(unittest.TestCase):
             )
 
         self.assertFalse(aipc_observer._watchdog.deliberately_stopped)
+
+
+class EntrypointOnlyComposeTests(unittest.TestCase):
+    """Variants whose compose service has an entrypoint but no command
+    (Strata): presets can't apply, and nothing may assume a server CLI."""
+
+    CONFIG = json.dumps({"name": "ista-iq3s", "services": {"strata": {
+        "entrypoint": ["/usr/bin/tini", "--", "/bin/sh", "/launch.sh"],
+        "command": None, "image": "ghcr.io/niko1221/strata"}}})
+    ENTRY = {"compose_path": "models/m/strata/compose/single/q/d.yml"}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.override_path = os.path.join(self.tmp.name, "override.yml")
+        self.repo = os.path.join(self.tmp.name, "repo")
+        os.makedirs(os.path.join(self.repo, "scripts", "lib"))
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("MODEL_DIR", None)
+
+    def _save_model_dir(self, value):
+        # Same contract as club-3090's resolver: print the value, or exit 1.
+        body = f"echo {value}" if value else "return 1"
+        with open(os.path.join(
+                self.repo, "scripts/lib/club-config.sh"), "w") as f:
+            f.write("club_config_get() { %s; }\n" % body)
+
+    def _runner(self):
+        fake = FakeRunner(self.CONFIG)
+
+        def run(cmd, **kwargs):
+            if "bash" in cmd:
+                return aipc_observer._run(cmd, **kwargs)
+            return fake(cmd, **kwargs)
+
+        run.calls = fake.calls
+        return run
+
+    def _boot(self, **kwargs):
+        runner = self._runner()
+        result = aipc_observer.boot_model_once(
+            self.repo, "strata/m", self.ENTRY, 8020, runner=runner,
+            override_path=self.override_path, **kwargs)
+        with open(self.override_path) as f:
+            svc = json.load(f)["services"]["strata"]
+        return result, svc, runner.calls[-1]
+
+    def test_debug_boot_falls_back_to_baseline_and_reports_it(self):
+        result, svc, up = self._boot(preset="debug", cache_ram=True)
+        self.assertIn("up", up["cmd"])
+        self.assertNotIn("command", svc)
+        self.assertEqual(
+            svc["labels"][aipc_observer.OBSERVER_PRESET_LABEL], "baseline")
+        self.assertEqual(result["preset"], "baseline")
+        self.assertFalse(result["cache_ram"])
+        self.assertIn("metrics", result["dropped_capabilities"])
+        self.assertIn("ram_cache", result["dropped_capabilities"])
+
+    def test_boot_passes_saved_model_dir(self):
+        self._save_model_dir("/home/u/models")
+        _, _, up = self._boot(cache_ram=False)
+        self.assertEqual(up["env"]["MODEL_DIR"], "/home/u/models")
+
+    def test_environment_model_dir_wins_over_saved_one(self):
+        self._save_model_dir("/saved")
+        os.environ["MODEL_DIR"] = "/from-env"
+        _, _, up = self._boot(cache_ram=False)
+        self.assertEqual(up["env"]["MODEL_DIR"], "/from-env")
+
+    def test_unset_model_dir_is_left_to_the_compose_default(self):
+        self._save_model_dir(None)
+        _, _, up = self._boot(cache_ram=False)
+        self.assertNotIn("MODEL_DIR", up["env"])
+
+    def test_restart_works_without_command_or_models_mount(self):
+        self._save_model_dir("/home/u/models")
+        info = {"container": "strata-m", "image": "img", "command": [],
+                "compose_file": "/r/d.yml", "service": "strata",
+                "working_dir": "/r", "host_port": "8020"}
+        runner = self._runner()
+        with mock.patch.dict(aipc_observer._config, model_repo=self.repo):
+            result = aipc_observer.restart_model(
+                "debug", model_info=info, runner=runner, cache_ram=True,
+                override_path=self.override_path)
+        self.assertEqual(result["preset"], "baseline")
+        self.assertIn("metrics", result["dropped_capabilities"])
+        self.assertEqual(
+            runner.calls[-1]["env"]["MODEL_DIR"], "/home/u/models")
+
+    def _inspect(self, cmd):
+        data = {"image": "img", "cmd": cmd, "entrypoint": ["/launch.sh"],
+                "labels": {}, "env": ["API_KEY=hunter2"]}
+        with mock.patch.object(
+                aipc_observer.subprocess, "run",
+                return_value=_Completed(stdout=json.dumps(data))), \
+             mock.patch.object(aipc_observer, "inspect_container_help",
+                               return_value=None) as probe:
+            return aipc_observer.inspect_container("c"), probe
+
+    def test_help_is_never_run_through_a_launcher_entrypoint(self):
+        info, probe = self._inspect(None)
+        probe.assert_not_called()
+        self.assertFalse(info["cache_ram_supported"])
+        _, probe = self._inspect(["--ctx-size", "1"])
+        probe.assert_called_once()
+
+    def test_api_key_is_not_published_in_model_info(self):
+        info, _ = self._inspect(None)
+        self.assertNotIn("hunter2", json.dumps(info))
+
+
+class EngineAuthTests(unittest.TestCase):
+    """Local engines that answer 401 until they get their container's key."""
+
+    def setUp(self):
+        self.seen = seen = []
+        self.key = "k1"
+        test = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                auth = self.headers.get("Authorization")
+                seen.append(auth)
+                ok = auth == f"Bearer {test.key}"
+                body = b'{"data": [{"id": "muse"}]}' if ok else b"{}"
+                self.send_response(200 if ok else 401)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(
+            ("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        for patch in (
+            mock.patch.dict(aipc_observer._engine_api_keys, clear=True),
+            mock.patch.object(aipc_observer, "detect_container",
+                              return_value="strata-m"),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def _container_key(self, getter):
+        return mock.patch.object(
+            aipc_observer, "container_api_key", side_effect=getter)
+
+    def test_ready_wait_and_model_name_use_the_container_key(self):
+        with self._container_key(lambda name: self.key) as lookup:
+            aipc_observer.wait_until_serving(
+                self.port, timeout=5, interval=0.01)
+            self.assertEqual(aipc_observer.detect_model(self.port), "muse")
+        self.assertEqual(self.seen, [None, "Bearer k1", "Bearer k1"])
+        lookup.assert_called_once()
+
+    def test_changed_key_is_looked_up_again(self):
+        with self._container_key(lambda name: self.key):
+            self.assertEqual(aipc_observer.detect_model(self.port), "muse")
+            self.key = "k2"
+            self.assertEqual(aipc_observer.detect_model(self.port), "muse")
+
+    def test_no_key_to_offer_reads_as_unavailable(self):
+        with self._container_key(lambda name: None):
+            self.assertIsNone(aipc_observer.detect_model(self.port))
+        self.assertEqual(self.seen, [None])
+
+    def test_container_api_key_reads_container_env(self):
+        runner = mock.Mock(return_value='["PATH=/bin", "API_KEY=abc=1"]')
+        self.assertEqual(
+            aipc_observer.container_api_key("c", runner=runner), "abc=1")
+        runner.return_value = "null"
+        self.assertIsNone(aipc_observer.container_api_key("c", runner=runner))
 
 
 class CurrentRunningModelInfoTests(unittest.TestCase):
