@@ -1,0 +1,86 @@
+# ===========================================================================
+# Ad-hoc variant: Muse Glimmer 1.5 30B on glimmer-turbo, one 24 GB card
+#
+#   Model:     Meta's official INT4 GGUF, its DFlash drafter and image reader
+#   Engine:    glimmer-turbo bbd3cb7 (patched llama.cpp), built locally from
+#              adhoc-variants/glimmer-turbo/Dockerfile
+#   KV:        q8_0      Max ctx: 262144      One request at a time
+#   Status:    experimental, not in the club-3090 registry
+#
+# Measured on the RTX 3090 Ti in aipc (2026-12-23): 210 tok/s over eight mixed
+# prompts, against 120 for the 3-bit Strata variant; a 69K prompt reads in
+# 37 s; 19.7 GB of VRAM in use afterwards. Setup: see ../README.md.
+# ===========================================================================
+name: glimmer-turbo
+services:
+  glimmer-turbo:
+    image: glimmer-turbo:bbd3cb7
+    pull_policy: never          # built on this machine, in no registry
+    container_name: ${ESTATE_CONTAINER:-llamacpp-muse-glimmer-1.5-30b-turbo}
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ports:
+      - "${BIND_HOST:-0.0.0.0}:${ESTATE_PORT:-${PORT:-8020}}:8020"
+    # LLAMA_API_KEY=<key>, root-only. Never put the key in this file or in
+    # `command`, which the dashboard displays.
+    env_file: /etc/aipc-observer-adhoc/glimmer-turbo.env
+    environment:
+      # Used only when a request names no effort: low, medium, high or xhigh.
+      REASONING_EFFORT: "${REASONING_EFFORT:-low}"
+      # Draft trees, as in the project's run.sh.
+      SPEC_TREE_N: "32"
+      SPEC_TREE_GROW: "0.01,0.5,0.8,0.1"
+    volumes:
+      # Not /models: the dashboard would take that for club-3090's model folder.
+      - /home/graywzc/models/muse-glimmer-1.5-30b-meta-int4-gguf:/weights:ro
+      # The start date goes into the system prompt: use the host's time zone.
+      - /etc/localtime:/etc/localtime:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${ESTATE_GPUS:-0}"]
+              capabilities: [gpu]
+    command:
+      - -m
+      - /weights/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
+      - --model-draft
+      - /weights/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
+      - --mmproj
+      - /weights/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf
+      - -ngl
+      - "999"
+      - -ngld
+      - "999"
+      - -fa
+      - "on"
+      - -np
+      - "1"
+      - -c
+      - "262144"
+      - -ctk
+      - q8_0
+      - -ctv
+      - q8_0
+      - -b
+      - "1536"
+      - --spec-type
+      - draft-dflash
+      - --spec-draft-n-max
+      - "15"
+      - --jinja
+      - --temp
+      - "1.0"
+      - --top-p
+      - "0.95"
+      - --top-k
+      - "64"
+      - --metrics
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8020"
+      - --alias
+      - muse-glimmer-1.5-30b

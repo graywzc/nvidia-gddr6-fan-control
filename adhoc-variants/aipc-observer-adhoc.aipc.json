@@ -1,0 +1,30 @@
+{
+  "variants": {
+    "llamacpp/muse-glimmer-1.5-30b-turbo": {
+      "model": "muse-glimmer-1.5-30b",
+      "engine": "llamacpp",
+      "workload": "single-user agent",
+      "status_note": "Ad-hoc: glimmer-turbo (patched llama.cpp) with Meta's INT4 file, DFlash drafter and image input. One request at a time.",
+      "max_ctx": 262144,
+      "compose_path": "/etc/aipc-observer-adhoc/llamacpp/glimmer-turbo.yml",
+      "weights_path": "/home/graywzc/models/muse-glimmer-1.5-30b-meta-int4-gguf",
+      "default_port": 8020,
+      "kv_format": "q8_0",
+      "tp": 1,
+      "topology": "single"
+    },
+    "strata/muse-glimmer-1.5-30b-iq3s-single-0.2.41": {
+      "model": "muse-glimmer-1.5-30b",
+      "engine": "strata",
+      "workload": "single-user agent",
+      "status_note": "Ad-hoc: club-3090's 3-bit Strata variant with the image moved from 0.2.40 to 0.2.41, which fixes its bug. Fallback for glimmer-turbo.",
+      "max_ctx": 262144,
+      "compose_path": "/etc/aipc-observer-adhoc/strata/strata-glimmer-iq3s-0.2.41.yml",
+      "weights_path": "/home/graywzc/models/muse-glimmer-1.5-30b-gsq-rco-gguf",
+      "default_port": 8020,
+      "kv_format": "q8_0",
+      "tp": 1,
+      "topology": "single"
+    }
+  }
+}

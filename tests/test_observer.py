@@ -291,6 +291,17 @@ class RequestTrackerTests(unittest.TestCase):
         self.assertEqual(self.tracker.active[200]["completion_tokens"], 12)
         self.assertEqual(self.tracker.active[200]["gen_tps"], 8.5)
 
+    def test_newer_llama_cpp_live_speed_reaches_the_active_row(self):
+        self.tracker.process_line(
+            "0.10.066.046 I slot launch_slot_: id  0 | task 9 | processing task, is_child = 0"
+        )
+        self.tracker.process_line(
+            "0.13.140.342 I slot print_timing: id  0 | task 9 | n_gen =    579, tg = 191.65 t/s, tg_3s = 191.98 t/s"
+        )
+
+        self.assertEqual(self.tracker.active[9]["completion_tokens"], 579)
+        self.assertEqual(self.state.active_requests[9]["gen_tps"], 191.65)
+
     def test_prefixed_live_timing_lines_update_throughput(self):
         self.tracker.process_line(
             "8487.39.425.108 I slot launch_slot_: id  0 | task 380639 | processing task, is_child = 0"
@@ -687,6 +698,15 @@ class LogSignalTests(unittest.TestCase):
         req = self.tracker.active[100]
         self.assertEqual(req["slot_route"], "warm")
         self.assertAlmostEqual(req["route_similarity"], 0.873)
+
+    def test_newer_llama_cpp_similarity_name_is_warm(self):
+        self.tracker.process_line(
+            "0.10.065.851 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.823 (> 0.100 thold), f_keep = 0.856"
+        )
+        self.tracker.process_line("I slot launch_slot_: id 0 | task 9 | processing task")
+        req = self.tracker.active[9]
+        self.assertEqual(req["slot_route"], "warm")
+        self.assertAlmostEqual(req["route_similarity"], 0.823)
 
     def test_lru_route_is_cold(self):
         self.tracker.process_line(
@@ -4003,6 +4023,12 @@ class EngineAuthTests(unittest.TestCase):
         with self._container_key(lambda name: None):
             self.assertIsNone(aipc_observer.detect_model(self.port))
         self.assertEqual(self.seen, [None])
+
+    def test_container_api_key_reads_llama_cpp_name(self):
+        for value, want in (("abc", "abc"), ("abc, def", "abc"), ("", None)):
+            env = json.dumps(["LLAMA_API_KEY=" + value])
+            self.assertEqual(aipc_observer.container_api_key(
+                "c", runner=lambda *a, **k: env), want)
 
     def test_container_api_key_reads_container_env(self):
         runner = mock.Mock(return_value='["PATH=/bin", "API_KEY=abc=1"]')
