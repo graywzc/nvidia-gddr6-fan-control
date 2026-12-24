@@ -49,6 +49,47 @@ environment it silently overrides the mount. Make sure `MODEL_DIR` is unset
 there, or that `weights_path` equals `$MODEL_DIR/<subdir>`; otherwise the
 dashboard can say "staged" while vLLM can't find the model.
 
+## Muse Glimmer 1.5 on aipc
+
+`aipc-observer-adhoc.aipc.json` holds two single-card variants:
+
+| Variant | What it is |
+|---|---|
+| `llamacpp/muse-glimmer-1.5-30b-turbo` | [glimmer-turbo](https://github.com/NevermindNilas/glimmer-turbo), a patched llama.cpp, with Meta's INT4 file |
+| `strata/muse-glimmer-1.5-30b-iq3s-single-0.2.41` | club-3090's 3-bit Strata variant with the image moved to 0.2.41; the way back |
+
+Build the image on aipc itself, because llama.cpp compiles for the CPU it is
+built on. This uses about 12 cores for a few minutes and no GPU:
+
+    docker build -t glimmer-turbo:bbd3cb7 adhoc-variants/glimmer-turbo
+
+The weights are three files from `meta-models/Muse-Glimmer-1.5-30B-GGUF`, in
+the folder `weights_path` names. Then, on aipc, install the files. The key is
+copied from the running Strata container, so clients keep the one they have,
+and it is never printed:
+
+    sudo install -d /etc/aipc-observer-adhoc/llamacpp /etc/aipc-observer-adhoc/strata
+    docker inspect strata-muse-glimmer-1.5-30b-iq3s-single \
+      --format '{{range .Config.Env}}{{println .}}{{end}}' \
+      | sed -n 's/^API_KEY=/LLAMA_API_KEY=/p' \
+      | sudo install -m 600 /dev/stdin /etc/aipc-observer-adhoc/glimmer-turbo.env
+    sudo test -s /etc/aipc-observer-adhoc/glimmer-turbo.env && echo "key saved"
+    sudo install -m 644 adhoc-variants/glimmer-turbo/glimmer-turbo.yml /etc/aipc-observer-adhoc/llamacpp/
+    sudo install -m 644 adhoc-variants/strata-glimmer-iq3s-0.2.41.yml /etc/aipc-observer-adhoc/strata/
+    sudo install -m 644 adhoc-variants/aipc-observer-adhoc.aipc.json /etc/aipc-observer-adhoc.json
+
+The server refuses to start with an empty key.
+
+Both serve port 8020, but under different model names, so clients need the new
+name after a switch: glimmer-turbo answers as `muse-glimmer-1.5-30b`.
+
+The turbo variant thinks at `low` effort unless a request names another one
+(`REASONING_EFFORT` in its compose changes that default). Strata's own default
+is `xhigh`.
+
+To move to a newer glimmer-turbo, change `TURBO_COMMIT` in the Dockerfile and
+the image tag in both the build command and the compose.
+
 ## Verifying
 
 From the club-3090 checkout, driving by endpoint (the uncataloged-model path

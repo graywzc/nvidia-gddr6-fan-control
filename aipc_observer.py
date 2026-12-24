@@ -3568,14 +3568,20 @@ _engine_api_keys = {}
 
 
 def container_api_key(name, runner=_run):
-    """The API_KEY a container was started with, or None."""
+    """The API key a container was started with, or None.
+
+    Strata reads API_KEY; llama.cpp reads LLAMA_API_KEY, which may hold
+    several comma-separated keys, any one of which is accepted.
+    """
     try:
         env = json.loads(runner(
             ["docker", "inspect", name, "--format", "{{json .Config.Env}}"],
             timeout=5))
     except Exception:
         return None
-    return _env_list_to_map(env).get("API_KEY") or None
+    env = _env_list_to_map(env)
+    keys = env.get("API_KEY") or env.get("LLAMA_API_KEY") or ""
+    return keys.split(",")[0].strip() or None
 
 
 def _engine_urlopen(url, timeout=5):
@@ -4516,11 +4522,13 @@ RE_EVAL_TIME = re.compile(
     r"eval time\s*=?\s+([\d.]+)\s*ms\s*/\s+(\d+)\s+tokens\s*\(\s*([\d.]+)\s*ms per token,\s*([\d.]+)\s+tokens per second\)"
 )
 RE_TOTAL_TIME = re.compile(r"total time\s*=?\s+([\d.]+)\s*ms\s*/\s+(\d+)\s+tokens")
-RE_DECODED = re.compile(r"n_decoded\s*=\s+(\d+),\s*tg\s*=\s+([\d.]+)\s*t/s")
+# Newer llama.cpp logs "n_gen =" for what used to be "n_decoded =", and
+# "f_sim_best =" for "sim_best =".
+RE_DECODED = re.compile(r"(?:n_decoded|n_gen)\s*=\s+(\d+),\s*tg\s*=\s+([\d.]+)\s*t/s")
 RE_CTX_SHIFT = re.compile(
     r"slot context shift,\s*n_keep\s*=\s*(\d+),\s*n_left\s*=\s*(\d+),\s*n_discard\s*=\s*(\d+)"
 )
-RE_ROUTE_WARM = re.compile(r"selected slot by LCP similarity,\s*sim_best\s*=\s*([\d.]+)")
+RE_ROUTE_WARM = re.compile(r"selected slot by LCP similarity,\s*(?:f_)?sim_best\s*=\s*([\d.]+)")
 RE_ROUTE_LRU = re.compile(r"selected slot by LRU")
 # Trace/debug-level lines from debug mode:
 RE_ACCESS = re.compile(r"done request:\s+(\w+)\s+(\S+)\s+\S+\s+(\d{3})")
@@ -4767,6 +4775,10 @@ class RequestTracker:
         if m and req is not None:
             req["completion_tokens"] = int(m.group(1))
             req["gen_tps"] = safe_float(m.group(2))
+            # The page shows the state's copy of the row, not this one.
+            self.state.update_active_request(
+                req["task_id"], {"gen_tps": req["gen_tps"]})
+            self.state.notify_subscribers()
             return
 
         m = RE_CTX_SHIFT.search(line)
