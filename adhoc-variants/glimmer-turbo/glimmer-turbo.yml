@@ -34,6 +34,8 @@ services:
     volumes:
       # Not /models: the dashboard would take that for club-3090's model folder.
       - /home/graywzc/models/muse-glimmer-1.5-30b-meta-int4-gguf:/weights:ro
+      # The start date goes into the system prompt: use the host's time zone.
+      - /etc/localtime:/etc/localtime:ro
     deploy:
       resources:
         reservations:

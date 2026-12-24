@@ -16,6 +16,9 @@ ARG GPU_INFO="8.6, 24564"
 ARG JOBS=12
 RUN printf '#!/bin/sh\necho "%s"\n' "$GPU_INFO" > /usr/local/bin/nvidia-smi \
  && chmod +x /usr/local/bin/nvidia-smi
+# The driver's libcuda is only mounted into running GPU containers; link against
+# the toolkit's stub. It stays in this stage.
+RUN ln -s /usr/local/cuda/lib64/stubs/libcuda.so /usr/lib/x86_64-linux-gnu/libcuda.so.1
 WORKDIR /src
 # The project's own installer pins the llama.cpp commit and applies its patches.
 RUN git init -q . \

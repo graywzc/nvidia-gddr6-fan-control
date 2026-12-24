@@ -87,6 +87,10 @@ The turbo variant thinks at `low` effort unless a request names another one
 (`REASONING_EFFORT` in its compose changes that default). Strata's own default
 is `xhigh`.
 
+It also tells the model the date it was started on, and keeps saying that until
+the next restart: changing it would make every open chat be read again. Clients
+that state the date themselves are unaffected.
+
 To move to a newer glimmer-turbo, change `TURBO_COMMIT` in the Dockerfile and
 the image tag in both the build command and the compose.
 
